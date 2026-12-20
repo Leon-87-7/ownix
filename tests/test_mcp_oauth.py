@@ -428,3 +428,34 @@ def test_refresh_replay_revokes_attackers_rotated_tokens(client: TestClient) -> 
     auth = {"Authorization": f"Bearer {stolen['access_token']}"}
     assert client.get("/api/mcp/ping", headers=auth).status_code == 401
     assert refresh_with(client, registered["client_id"], stolen["refresh_token"]).status_code == 400
+
+
+def test_replay_racing_a_rotation_cannot_be_overwritten(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Force the interleaving Codex reported: the replay's revocation lands
+    after the rotation's checks but before it binds the new token."""
+    from src.api import mcp_oauth
+
+    registered, tokens = full_grant(client)
+    original_issue = mcp_oauth._issue_tokens
+    state: dict[str, str] = {}
+
+    async def issue_then_revoke(chat_id: int, client_id: str, grant_id: str):
+        issued = await original_issue(chat_id, client_id, grant_id)
+        if not state:
+            state["grant_id"] = grant_id
+            await mcp_oauth._revoke_grant(grant_id)
+        return issued
+
+    monkeypatch.setattr(mcp_oauth, "_issue_tokens", issue_then_revoke)
+    # Code exchange already ran; only the refresh below goes through the hook.
+    response = refresh_with(client, registered["client_id"], tokens["refresh_token"])
+    assert response.json()["error"] == "invalid_grant"
+    old_auth = {"Authorization": f"Bearer {tokens['access_token']}"}
+    assert client.get("/api/mcp/ping", headers=old_auth).status_code == 401
+    assert asyncio.run(mcp_oauth._grant_revoked(state["grant_id"]))
+    from src.auth import mcp_tokens
+
+    # Neither the old nor the freshly issued access token survives.
+    assert asyncio.run(mcp_tokens.list_mcp_tokens(CHAT_ID)) == []

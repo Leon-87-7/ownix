@@ -59,6 +59,7 @@ _REFRESH_PREFIX = "oauth_refresh:"
 _USED_CODE_PREFIX = "oauth_code_used:"
 _USED_REFRESH_PREFIX = "oauth_refresh_used:"
 _GRANT_PREFIX = "oauth_grant:"
+_REVOKED_GRANT_PREFIX = "oauth_grant_revoked:"
 
 CODE_TTL_SECONDS = 600
 CONSENT_TTL_SECONDS = 600
@@ -465,15 +466,24 @@ async def _save_grant(grant_id: str, grant: dict[str, Any]) -> None:
     await session_store.kv_set(f"{_GRANT_PREFIX}{grant_id}", json.dumps(grant), ex=REFRESH_TTL_SECONDS)
 
 
+async def _grant_revoked(grant_id: str) -> bool:
+    return await session_store.kv_get(f"{_REVOKED_GRANT_PREFIX}{grant_id}") is not None
+
+
 async def _revoke_grant(grant_id: str) -> None:
     """Replay detected: mark the grant dead and revoke its current access token
-    now. Bearer auth never consults the grant, so the live token must go too."""
+    now. Bearer auth never consults the grant, so the live token must go too.
+
+    The revoked flag is its own key, never rewritten by rotation, and is set
+    *before* the grant record is read; `_bind_tokens_to_grant` writes the
+    record *before* reading the flag. Whichever order a concurrent rotation
+    and revocation interleave in, one side sees the other's write: either
+    this read finds the new access token, or the rotation finds the flag.
+    """
+    await session_store.kv_set(f"{_REVOKED_GRANT_PREFIX}{grant_id}", "1", ex=REFRESH_TTL_SECONDS)
     grant = await _get_grant(grant_id)
-    if grant is None or grant.get("revoked"):
-        return
-    grant["revoked"] = True
-    await _save_grant(grant_id, grant)
-    await mcp_tokens.revoke_mcp_token(int(grant["chat_id"]), grant["access_token_id"])
+    if grant is not None:
+        await mcp_tokens.revoke_mcp_token(int(grant["chat_id"]), grant["access_token_id"])
 
 
 async def _issue_tokens(chat_id: int, client_id: str, grant_id: str) -> dict[str, Any]:
@@ -506,15 +516,16 @@ async def _issue_tokens(chat_id: int, client_id: str, grant_id: str) -> dict[str
 async def _bind_tokens_to_grant(
     grant_id: str, chat_id: int, client_id: str, tokens: dict[str, Any]
 ) -> bool:
-    """Record the new access token as the grant's live one. Returns False —
-    after revoking the new token — if the grant was revoked meanwhile (a
-    replay landing between this rotation's checks and its write)."""
-    grant = await _get_grant(grant_id) or {"chat_id": chat_id, "client_id": client_id}
-    if grant.get("revoked"):
+    """Record the new access token as the grant's live one, then check the
+    revoked flag (order matters — see `_revoke_grant`). Returns False, after
+    revoking the new token, if the grant was revoked meanwhile."""
+    await _save_grant(
+        grant_id,
+        {"chat_id": chat_id, "client_id": client_id, "access_token_id": tokens["_access_token_id"]},
+    )
+    if await _grant_revoked(grant_id):
         await mcp_tokens.revoke_mcp_token(chat_id, tokens["_access_token_id"])
         return False
-    grant["access_token_id"] = tokens["_access_token_id"]
-    await _save_grant(grant_id, grant)
     return True
 
 
@@ -582,8 +593,7 @@ async def _grant_refresh_token(form: Any, client_id: str, client: dict[str, Any]
     await session_store.kv_set(
         f"{_USED_REFRESH_PREFIX}{_hash(refresh)}", grant_id, ex=REFRESH_TTL_SECONDS
     )
-    record = await _get_grant(grant_id)
-    if record is None or record.get("revoked"):
+    if await _grant_revoked(grant_id):
         return _oauth_error("invalid_grant", "Access was revoked")
     # Dashboard revocation is authoritative: once the linked access token is
     # revoked (not merely expired), its refresh token must not mint a
@@ -595,9 +605,12 @@ async def _grant_refresh_token(form: Any, client_id: str, client: dict[str, Any]
     # Issue first, then revoke: a failure in between leaves the client with
     # a working new pair instead of locking it out with nothing.
     tokens = await _issue_tokens(chat_id, client_id, grant_id)
-    if not await _bind_tokens_to_grant(grant_id, chat_id, client_id, tokens):
-        return _oauth_error("invalid_grant", "Access was revoked")
+    bound = await _bind_tokens_to_grant(grant_id, chat_id, client_id, tokens)
+    # The old access token goes either way: replaced on success, and on a lost
+    # race a concurrent revocation may have read the new id instead of it.
     await mcp_tokens.revoke_mcp_token(chat_id, grant["access_token_id"])
+    if not bound:
+        return _oauth_error("invalid_grant", "Access was revoked")
     await _touch_client(client_id, client)
     return _token_response(tokens)
 
