@@ -506,3 +506,34 @@ async def test_auth_and_rate_limit_happen_before_data_access(
 def test_tool_decorator_rejects_sync_function() -> None:
     with pytest.raises(TypeError, match="only supports async tool functions"):
         mcp_server._tool(name="broken")(lambda: "nope")
+
+
+@pytest.mark.parametrize(
+    ("origin", "allowed"),
+    [
+        (None, True),
+        ("https://claude.ai", True),
+        ("https://claude.com", True),
+        ("https://evil.example", False),
+        ("https://claude.ai.evil.example", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_transport_security_accepts_claude_origins_only(
+    origin: str | None, allowed: bool
+) -> None:
+    """claude.ai's connector backend sends `Origin: https://claude.ai`; the
+    SDK's DNS-rebinding guard must let it through while still refusing any
+    other browser origin."""
+    from mcp.server.transport_security import TransportSecurityMiddleware
+    from starlette.requests import Request
+
+    headers = [(b"host", b"localhost:8000"), (b"content-type", b"application/json")]
+    if origin is not None:
+        headers.append((b"origin", origin.encode()))
+    request = Request({"type": "http", "method": "POST", "path": "/", "headers": headers})
+    guard = TransportSecurityMiddleware(mcp_server.mcp.settings.transport_security)
+    rejection = await guard.validate_request(request, is_post=True)
+    assert (rejection is None) is allowed
+    if not allowed:
+        assert rejection.status_code == 403
