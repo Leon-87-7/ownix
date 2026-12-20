@@ -498,3 +498,42 @@ def test_dashboard_revoke_of_connector_token_kills_refresh(client: TestClient) -
     assert client.delete(f"/api/mcp/tokens/{token_id}").status_code == 404
     client.cookies.clear()
     assert refresh_with(client, registered["client_id"], tokens["refresh_token"]).status_code == 400
+
+
+def test_replay_during_rotation_is_detected(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Codex's interleaving: a replay arrives after the first request consumed
+    the refresh token but before rotation finished. The consumed record is a
+    tombstone from the instant of consumption, so the replay is detected and
+    the in-flight rotation ends up revoked."""
+    from src.api import mcp_oauth
+
+    registered, tokens = full_grant(client)
+    original_issue = mcp_oauth._issue_tokens
+    replay_results: list[object] = []
+
+    async def issue_with_concurrent_replay(chat_id: int, client_id: str, grant_id: str):
+        if not replay_results:
+            # What a concurrent replay request runs at this moment.
+            replay_results.append(
+                await mcp_oauth._consume(mcp_oauth._REFRESH_PREFIX, tokens["refresh_token"], grant_id)
+            )
+        return await original_issue(chat_id, client_id, grant_id)
+
+    monkeypatch.setattr(mcp_oauth, "_issue_tokens", issue_with_concurrent_replay)
+    response = refresh_with(client, registered["client_id"], tokens["refresh_token"])
+    assert replay_results == [None]
+    assert response.json()["error"] == "invalid_grant"
+    from src.auth import mcp_tokens
+
+    assert asyncio.run(mcp_tokens.list_mcp_tokens(CHAT_ID)) == []
+
+
+def test_kv_swap_if_exists_keeps_ttl_and_skips_missing(client: TestClient) -> None:
+    from src.auth import session as session_store
+
+    asyncio.run(session_store.kv_set("k", "old", ex=60))
+    assert asyncio.run(session_store.kv_swap_if_exists("k", "new")) == "old"
+    value, expires_at = session_store._memory["k"]
+    assert value == "new" and expires_at is not None
+    assert asyncio.run(session_store.kv_swap_if_exists("missing", "x")) is None
+    assert "missing" not in session_store._memory

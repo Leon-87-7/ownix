@@ -120,6 +120,23 @@ async def kv_set_if_exists(key: str, value: str) -> None:
         await _client().set(key, value, xx=True, keepttl=True)
 
 
+async def kv_swap_if_exists(key: str, value: str) -> str | None:
+    """Atomically replace `key`'s value, keeping its TTL, and return the old
+    value — or None (writing nothing) if `key` is absent.
+
+    One Redis command (`SET XX KEEPTTL GET`), so of two concurrent callers
+    exactly one gets the original value back; the other gets whatever the
+    first wrote. Used to turn a single-use credential into a tombstone in
+    the same step that consumes it.
+    """
+    if _use_memory():
+        old = _memory_get(key)
+        if old is not None:
+            _memory[key] = (value, _memory[key][1])
+        return old
+    return await _client().set(key, value, xx=True, keepttl=True, get=True)
+
+
 async def kv_delete(key: str) -> None:
     if _use_memory():
         _memory.pop(key, None)

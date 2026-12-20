@@ -56,8 +56,6 @@ _CLIENT_PREFIX = "oauth_client:"
 _CODE_PREFIX = "oauth_code:"
 _CONSENT_PREFIX = "oauth_consent:"
 _REFRESH_PREFIX = "oauth_refresh:"
-_USED_CODE_PREFIX = "oauth_code_used:"
-_USED_REFRESH_PREFIX = "oauth_refresh_used:"
 _GRANT_PREFIX = "oauth_grant:"
 _REVOKED_GRANT_PREFIX = "oauth_grant_revoked:"
 
@@ -566,19 +564,39 @@ async def _touch_client(client_id: str, client: dict[str, Any]) -> None:
     )
 
 
+# Codes and refresh tokens are consumed by atomically swapping their record
+# for a tombstone naming the grant (`kv_swap_if_exists`), not by deleting it.
+# Whoever gets the live record back is the one redemption; anyone who gets a
+# tombstone back presented a used credential — revoke that grant. There is
+# no moment where the credential is gone but not yet marked used.
+_TOMBSTONE_KEY = "consumed_by_grant"
+
+
+async def _consume(prefix: str, credential: str, grant_id: str) -> dict[str, Any] | None:
+    """Consume a single-use credential. Returns its record on first use; on
+    reuse revokes the grant the first use created and returns None; None
+    too for an unknown or expired credential."""
+    tombstone = json.dumps({_TOMBSTONE_KEY: grant_id})
+    raw = await session_store.kv_swap_if_exists(f"{prefix}{credential}", tombstone)
+    if raw is None:
+        return None
+    record = json.loads(raw)
+    if _TOMBSTONE_KEY in record:
+        await _revoke_grant(record[_TOMBSTONE_KEY])
+        return None
+    return record
+
+
 async def _grant_authorization_code(
     form: Any, client_id: str, client: dict[str, Any]
 ) -> Response:
     code = str(form.get("code", ""))
-    raw = await session_store._redeem_token(_CODE_PREFIX, code) if code else None
-    if raw is None:
-        # RFC 6749 §4.1.2: a code presented twice means it leaked — revoke
-        # the grant its first redemption created.
-        used = await session_store.kv_get(f"{_USED_CODE_PREFIX}{_hash(code)}") if code else None
-        if used is not None:
-            await _revoke_grant(used)
+    grant_id = secrets.token_urlsafe(16)
+    # RFC 6749 §4.1.2: a code presented twice means it leaked — `_consume`
+    # revokes the grant its first redemption created.
+    grant = await _consume(_CODE_PREFIX, code, grant_id) if code else None
+    if grant is None:
         return _oauth_error("invalid_grant", "Invalid or expired code")
-    grant = json.loads(raw)
     if grant["client_id"] != client_id or grant["redirect_uri"] != form.get("redirect_uri"):
         return _oauth_error("invalid_grant", "Code was issued to another client")
     if not _pkce_matches(str(form.get("code_verifier", "")), grant["code_challenge"]):
@@ -586,8 +604,6 @@ async def _grant_authorization_code(
     chat_id = int(grant["chat_id"])
     if await database.get_user_status(chat_id) != "approved":
         return _oauth_error("invalid_grant", "Account is not active")
-    grant_id = secrets.token_urlsafe(16)
-    await session_store.kv_set(f"{_USED_CODE_PREFIX}{_hash(code)}", grant_id, ex=CODE_TTL_SECONDS)
     tokens = await _issue_tokens(chat_id, client_id, grant_id)
     if not await _bind_tokens_to_grant(grant_id, chat_id, client_id, tokens):
         return _oauth_error("invalid_grant", "Authorization code was reused")
@@ -601,23 +617,22 @@ async def _grant_refresh_token(form: Any, client_id: str, client: dict[str, Any]
         return _oauth_error("invalid_grant", "Invalid or expired refresh token")
     # Validate before consuming: a refresh token presented by the wrong client
     # must not be burned out from under its real owner.
-    peeked = await session_store.kv_get(f"{_REFRESH_PREFIX}{refresh}")
-    if peeked is not None and json.loads(peeked)["client_id"] != client_id:
+    peeked_raw = await session_store.kv_get(f"{_REFRESH_PREFIX}{refresh}")
+    if peeked_raw is None:
         return _oauth_error("invalid_grant", "Invalid or expired refresh token")
-    raw = await session_store._redeem_token(_REFRESH_PREFIX, refresh)
-    if raw is None:
-        # RFC 9700 §4.14.2: an already-rotated refresh token came back, so one
-        # of its two holders is not the client — revoke the whole grant.
-        used = await session_store.kv_get(f"{_USED_REFRESH_PREFIX}{_hash(refresh)}")
-        if used is not None:
-            await _revoke_grant(used)
+    peeked = json.loads(peeked_raw)
+    # Every record a refresh token ever holds (live or tombstone) names the
+    # same grant, so the peek's grant id is the one to tombstone with.
+    peeked_grant = peeked.get("grant_id") or peeked.get(_TOMBSTONE_KEY)
+    if "client_id" in peeked and peeked["client_id"] != client_id:
         return _oauth_error("invalid_grant", "Invalid or expired refresh token")
-    grant = json.loads(raw)
+    # RFC 9700 §4.14.2: an already-rotated refresh token came back, so one of
+    # its two holders is not the client — `_consume` revokes the whole grant.
+    grant = await _consume(_REFRESH_PREFIX, refresh, peeked_grant)
+    if grant is None:
+        return _oauth_error("invalid_grant", "Invalid or expired refresh token")
     chat_id = int(grant["chat_id"])
     grant_id = grant["grant_id"]
-    await session_store.kv_set(
-        f"{_USED_REFRESH_PREFIX}{_hash(refresh)}", grant_id, ex=REFRESH_TTL_SECONDS
-    )
     if await _grant_revoked(grant_id):
         return _oauth_error("invalid_grant", "Access was revoked")
     # Dashboard revocation is authoritative: once the linked access token is
