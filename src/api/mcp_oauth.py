@@ -36,6 +36,7 @@ import html
 import json
 import secrets
 import time
+from string import Template
 from typing import Any
 from urllib.parse import unquote_plus, urlencode, urlparse
 
@@ -73,7 +74,8 @@ CLIENT_TTL_SECONDS = REFRESH_TTL_SECONDS
 _ALLOWED_REDIRECT_HOSTS = frozenset({"claude.ai", "claude.com"})
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
-_ACCESS_TOKEN_LABEL = "OAuth connector"
+_CONNECTOR_LABEL = "OAuth connector"
+_BEARER_SCHEME = "Bearer"
 _SCOPES = ["offline_access"]
 _AUTH_METHODS = ("none", "client_secret_post", "client_secret_basic")
 _BLOCKED_SESSION_SOURCES = frozenset({"reviewer_login", "viewer_login"})
@@ -203,7 +205,7 @@ def _pkce_matches(verifier: str, challenge: str) -> bool:
 
 def _with_query(uri: str, params: dict[str, str]) -> str:
     separator = "&" if urlparse(uri).query else "?"
-    return f"{uri}{separator}{urlencode(params)}"
+    return "".join((uri, separator, urlencode(params)))
 
 
 async def _session_chat_id(request: Request) -> int | None:
@@ -218,26 +220,61 @@ async def _session_chat_id(request: Request) -> int | None:
     return chat_id
 
 
-def _page(title: str, body: str, status: int = 200) -> HTMLResponse:
-    return HTMLResponse(
-        f"""<!doctype html>
+# Pages are fixed `Template`s; every value substituted into one is
+# `html.escape`d by `_render` — nothing reaches the markup unescaped.
+_PAGE = Template(
+    """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>{html.escape(title)}</title>
+<title>$title</title>
 <style>
-body{{font-family:system-ui,sans-serif;background:#0f1115;color:#e8e8ea;display:grid;
-place-items:center;min-height:100vh;margin:0;padding:16px;box-sizing:border-box}}
-main{{max-width:420px;width:100%;background:#181b21;border:1px solid #2a2e37;border-radius:12px;padding:24px}}
-h1{{font-size:1.2rem;margin:0 0 12px}} p{{line-height:1.5;color:#b8bac2}}
-.row{{display:flex;gap:12px;margin-top:20px}}
-button,a.btn{{flex:1;padding:10px 14px;border-radius:8px;border:1px solid #2a2e37;font-size:1rem;
-cursor:pointer;text-align:center;text-decoration:none;color:#e8e8ea;background:transparent}}
-button.primary,a.primary{{background:#e8e8ea;color:#0f1115;border-color:#e8e8ea}}
-</style></head><body><main>{body}</main></body></html>""",
+body{font-family:system-ui,sans-serif;background:#0f1115;color:#e8e8ea;display:grid;
+place-items:center;min-height:100vh;margin:0;padding:16px;box-sizing:border-box}
+main{max-width:420px;width:100%;background:#181b21;border:1px solid #2a2e37;border-radius:12px;padding:24px}
+h1{font-size:1.2rem;margin:0 0 12px} p{line-height:1.5;color:#b8bac2}
+.row{display:flex;gap:12px;margin-top:20px}
+button,a.btn{flex:1;padding:10px 14px;border-radius:8px;border:1px solid #2a2e37;font-size:1rem;
+cursor:pointer;text-align:center;text-decoration:none;color:#e8e8ea;background:transparent}
+button.primary,a.primary{background:#e8e8ea;color:#0f1115;border-color:#e8e8ea}
+</style></head><body><main>$body</main></body></html>"""
+)
+_MESSAGE_BODY = Template("<h1>$heading</h1><p>$text</p>")
+_SIGN_IN_BODY = Template(
+    "<h1>Sign in to Ownix first</h1>"
+    "<p>Sign in to the Ownix dashboard in this browser, then come back to this tab "
+    "and press Continue.</p>"
+    '<div class="row"><a class="btn" href="$login" target="_blank" rel="noopener">Sign in</a>'
+    '<a class="btn primary" href="$retry">Continue</a></div>'
+)
+_CONSENT_BODY = Template(
+    "<h1>Connect $name to Ownix?</h1>"
+    "<p><strong>$name</strong> ($host) will be able to read your Index, manage your "
+    "Spaces and delete links you approve, using the Ownix MCP tools.</p>"
+    "<p>You can revoke access any time from the dashboard's MCP tokens list.</p>"
+    '<form method="post" action="/api/oauth/authorize" class="row">'
+    '<input type="hidden" name="ticket" value="$ticket">'
+    '<button type="submit" name="decision" value="deny">Cancel</button>'
+    '<button type="submit" name="decision" value="approve" class="primary">Approve</button>'
+    "</form>"
+)
+
+
+def _render(template: Template, **values: str) -> str:
+    return template.substitute({k: html.escape(v, quote=True) for k, v in values.items()})
+
+
+def _page(title: str, body: str, status: int = 200) -> HTMLResponse:
+    """`body` must already be rendered markup (from `_render`)."""
+    return HTMLResponse(
+        _PAGE.substitute(title=html.escape(title), body=body),
         status_code=status,
         headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY"},
     )
+
+
+def _message_page(heading: str, text: str, status: int) -> HTMLResponse:
+    return _page("Ownix", _render(_MESSAGE_BODY, heading=heading, text=text), status)
 
 
 # --- Registration -------------------------------------------------------------
@@ -309,9 +346,9 @@ async def authorize(request: Request) -> Response:
     # Until client_id + redirect_uri are verified, errors render here instead
     # of redirecting — never bounce to an unregistered URI (open redirect).
     if client is None:
-        return _page("Ownix", "<h1>Unknown application</h1><p>This sign-in link is invalid.</p>", 400)
+        return _message_page("Unknown application", "This sign-in link is invalid.", 400)
     if redirect_uri not in client["redirect_uris"]:
-        return _page("Ownix", "<h1>Invalid redirect</h1><p>This sign-in link is invalid.</p>", 400)
+        return _message_page("Invalid redirect", "This sign-in link is invalid.", 400)
 
     state = params.get("state", "")
 
@@ -335,16 +372,8 @@ async def authorize(request: Request) -> Response:
         retry_url = f"{dashboard_base()}{request.url.path}"
         if request.url.query:
             retry_url = f"{retry_url}?{request.url.query}"
-        retry = html.escape(retry_url, quote=True)
-        login = html.escape(f"{dashboard_base()}/login", quote=True)
-        return _page(
-            "Sign in to Ownix",
-            "<h1>Sign in to Ownix first</h1>"
-            "<p>Sign in to the Ownix dashboard in this browser, then come back to this tab "
-            "and press Continue.</p>"
-            f'<div class="row"><a class="btn" href="{login}" target="_blank" rel="noopener">Sign in</a>'
-            f'<a class="btn primary" href="{retry}">Continue</a></div>',
-        )
+        body = _render(_SIGN_IN_BODY, login=f"{dashboard_base()}/login", retry=retry_url)
+        return _page("Sign in to Ownix", body)
 
     ticket = await session_store._mint_token(
         _CONSENT_PREFIX,
@@ -359,20 +388,13 @@ async def authorize(request: Request) -> Response:
         ),
         CONSENT_TTL_SECONDS,
     )
-    name = html.escape(client["client_name"])
-    host = html.escape(urlparse(redirect_uri).netloc)
-    return _page(
-        "Connect to Ownix",
-        f"<h1>Connect {name} to Ownix?</h1>"
-        f"<p><strong>{name}</strong> ({host}) will be able to read your Index, manage your "
-        "Spaces and delete links you approve, using the Ownix MCP tools.</p>"
-        "<p>You can revoke access any time from the dashboard's MCP tokens list.</p>"
-        '<form method="post" action="/api/oauth/authorize" class="row">'
-        f'<input type="hidden" name="ticket" value="{html.escape(ticket, quote=True)}">'
-        '<button type="submit" name="decision" value="deny">Cancel</button>'
-        '<button type="submit" name="decision" value="approve" class="primary">Approve</button>'
-        "</form>",
+    body = _render(
+        _CONSENT_BODY,
+        name=client["client_name"],
+        host=urlparse(redirect_uri).netloc,
+        ticket=ticket,
     )
+    return _page("Connect to Ownix", body)
 
 
 @oauth_router.post("/api/oauth/authorize")
@@ -381,12 +403,12 @@ async def authorize_decision(request: Request) -> Response:
     ticket = str(form.get("ticket", ""))
     raw = await session_store._redeem_token(_CONSENT_PREFIX, ticket) if ticket else None
     if raw is None:
-        return _page("Ownix", "<h1>This request expired</h1><p>Start the connection again.</p>", 400)
+        return _message_page("This request expired", "Start the connection again.", 400)
     consent = json.loads(raw)
     # The ticket alone is not enough: the browser submitting it must still be
     # signed in as the same user who saw the consent page.
     if await _session_chat_id(request) != consent["chat_id"]:
-        return _page("Ownix", "<h1>Session mismatch</h1><p>Start the connection again.</p>", 403)
+        return _message_page("Session mismatch", "Start the connection again.", 403)
 
     query: dict[str, str] = {}
     if form.get("decision") == "approve":
@@ -429,7 +451,7 @@ def _client_credentials(request: Request, form: Any) -> tuple[str, str | None]:
 
 async def _issue_tokens(chat_id: int, client_id: str, grant_id: str) -> dict[str, Any]:
     access_token = await mcp_tokens.issue_mcp_token(
-        chat_id, label=_ACCESS_TOKEN_LABEL, ttl=ACCESS_TTL_SECONDS, retain=REFRESH_TTL_SECONDS
+        chat_id, label=_CONNECTOR_LABEL, ttl=ACCESS_TTL_SECONDS, retain=REFRESH_TTL_SECONDS
     )
     access_token_id = mcp_tokens.mcp_token_id(access_token)
     refresh_token = await session_store._mint_token(
@@ -446,7 +468,7 @@ async def _issue_tokens(chat_id: int, client_id: str, grant_id: str) -> dict[str
     )
     return {
         "access_token": access_token,
-        "token_type": "Bearer",
+        "token_type": _BEARER_SCHEME,
         "expires_in": ACCESS_TTL_SECONDS,
         "refresh_token": refresh_token,
         "scope": " ".join(_SCOPES),

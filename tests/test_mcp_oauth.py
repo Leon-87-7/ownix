@@ -395,3 +395,12 @@ def test_resource_metadata_matches_slashless_url(client: TestClient) -> None:
     assert resource["resource"] == f"{API}/api/mcp"
     slashed = client.get("/api/mcp/ping").headers["www-authenticate"]
     assert slashed.endswith('oauth-protected-resource/api/mcp/"')
+
+
+def test_consent_page_escapes_client_name(client: TestClient) -> None:
+    registered = register(client, client_name='<script>alert(1)</script>"x')
+    _, challenge = pkce()
+    login(client)
+    page = client.get("/api/oauth/authorize", params=authorize_params(registered["client_id"], challenge))
+    assert "<script>" not in page.text
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;&quot;x" in page.text
