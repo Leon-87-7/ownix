@@ -96,28 +96,28 @@ async def kv_get(key: str) -> str | None:
     return _memory_get(key) if _use_memory() else await _client().get(key)
 
 
-async def kv_set(key: str, value: str) -> None:
+async def kv_set(key: str, value: str, *, ex: int | None = None) -> None:
     if _use_memory():
-        _memory_set(key, value)
+        _memory_set(key, value, ex=ex)
     else:
-        await _client().set(key, value)
+        await _client().set(key, value, ex=ex)
 
 
 async def kv_set_if_exists(key: str, value: str) -> None:
     """Write only if `key` is still present — no-op if it was deleted
     concurrently (guards a revoke racing a read-then-write elsewhere).
 
-    Only valid for non-expiring keys: on the memory backend, a raw `key in
-    _memory` check would still see a lazily-expired entry (only
-    `_memory_get`'s read path evicts it), resurrecting it without a TTL —
-    unlike Redis's `XX`, which already treats an expired key as absent.
-    `_memory_get(key) is not None` matches that semantics.
+    Any expiry already on `key` is kept (Redis `KEEPTTL`; the memory backend
+    reuses the stored deadline), so touching a key written with
+    `kv_set(..., ex=...)` never makes it permanent. The memory branch goes
+    through `_memory_get` first so a lazily-expired entry counts as absent,
+    matching Redis's `XX`.
     """
     if _use_memory():
         if _memory_get(key) is not None:
-            _memory_set(key, value)
+            _memory[key] = (value, _memory[key][1])
     else:
-        await _client().set(key, value, xx=True)
+        await _client().set(key, value, xx=True, keepttl=True)
 
 
 async def kv_delete(key: str) -> None:

@@ -16,7 +16,11 @@ not introduce a new credential type:
 - `/api/oauth/token` issues a normal MCP bearer token
   (`mcp_tokens.issue_mcp_token`) as the access token — the existing
   middleware already resolves it on `/api/mcp/*` — plus a rotating,
-  single-use refresh token bound to that access token.
+  single-use refresh token bound to that access token. Access tokens expire
+  after an hour (`expires_in`), so a leaked one is short-lived; the refresh
+  token rotates on every use.
+- Registration only accepts claude.ai / claude.com (or loopback) redirect
+  URIs, and unused client records age out.
 
 Revoking the connector's token in the dashboard is authoritative: a refresh
 token whose linked access token is gone is rejected, so the client cannot
@@ -33,7 +37,7 @@ import json
 import secrets
 import time
 from typing import Any
-from urllib.parse import unquote, urlencode, urlparse
+from urllib.parse import unquote_plus, urlencode, urlparse
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -51,10 +55,23 @@ _CLIENT_PREFIX = "oauth_client:"
 _CODE_PREFIX = "oauth_code:"
 _CONSENT_PREFIX = "oauth_consent:"
 _REFRESH_PREFIX = "oauth_refresh:"
+_USED_CODE_PREFIX = "oauth_code_used:"
+_REVOKED_GRANT_PREFIX = "oauth_grant_revoked:"
 
 CODE_TTL_SECONDS = 600
 CONSENT_TTL_SECONDS = 600
+ACCESS_TTL_SECONDS = 3600
 REFRESH_TTL_SECONDS = 90 * 24 * 3600
+# A registered client that never completes a grant ages out; every
+# successful token grant pushes this back out.
+CLIENT_TTL_SECONDS = REFRESH_TTL_SECONDS
+
+# Registration accepts redirect URIs only on these hosts (plus loopback for
+# local/native clients). Ownix has one intended OAuth client — claude.ai's
+# connector — so open registration to any https host would only serve to
+# let a third party collect codes through a consent page it named itself.
+_ALLOWED_REDIRECT_HOSTS = frozenset({"claude.ai", "claude.com"})
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 _ACCESS_TOKEN_LABEL = "OAuth connector"
 _SCOPES = ["offline_access"]
@@ -81,20 +98,26 @@ def mcp_resource_url() -> str:
     return f"{api_base()}/api/mcp/"
 
 
-def resource_metadata_url() -> str:
-    return f"{api_base()}/.well-known/oauth-protected-resource/api/mcp/"
+def resource_metadata_url(*, trailing_slash: bool = True) -> str:
+    suffix = "/" if trailing_slash else ""
+    return f"{api_base()}/.well-known/oauth-protected-resource/api/mcp{suffix}"
 
 
-def www_authenticate_header() -> str:
-    return f'Bearer resource_metadata="{resource_metadata_url()}"'
+def www_authenticate_header(path: str = "/api/mcp/") -> str:
+    """Point at the metadata document whose `resource` matches the URL the
+    client actually called, with or without the trailing slash — clients
+    compare the two, and users paste either form."""
+    url = resource_metadata_url(trailing_slash=path != "/api/mcp")
+    return f'Bearer resource_metadata="{url}"'
 
 
 # --- Discovery ----------------------------------------------------------------
 
 
-def _protected_resource_metadata() -> dict[str, Any]:
+def _protected_resource_metadata(*, trailing_slash: bool = True) -> dict[str, Any]:
+    resource = mcp_resource_url() if trailing_slash else mcp_resource_url().rstrip("/")
     return {
-        "resource": mcp_resource_url(),
+        "resource": resource,
         "authorization_servers": [api_base()],
         "scopes_supported": _SCOPES,
         "bearer_methods_supported": ["header"],
@@ -103,10 +126,16 @@ def _protected_resource_metadata() -> dict[str, Any]:
 
 
 @oauth_router.get("/.well-known/oauth-protected-resource")
-@oauth_router.get("/.well-known/oauth-protected-resource/api/mcp")
 @oauth_router.get("/.well-known/oauth-protected-resource/api/mcp/")
 async def protected_resource_metadata() -> dict[str, Any]:
     return _protected_resource_metadata()
+
+
+@oauth_router.get("/.well-known/oauth-protected-resource/api/mcp")
+async def protected_resource_metadata_no_slash() -> dict[str, Any]:
+    # RFC 9728 §3.1: the metadata URL is derived from the resource URL, so
+    # `/api/mcp` (no slash) gets a document naming exactly that resource.
+    return _protected_resource_metadata(trailing_slash=False)
 
 
 @oauth_router.get("/.well-known/oauth-authorization-server")
@@ -146,10 +175,10 @@ def _valid_redirect_uri(uri: str) -> bool:
         return False
     if parsed.fragment or not parsed.netloc:
         return False
-    if parsed.scheme == "https":
+    if parsed.scheme == "https" and parsed.hostname in _ALLOWED_REDIRECT_HOSTS:
         return True
     # Loopback redirects for local/native clients (RFC 8252 §7.3).
-    return parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+    return parsed.scheme in {"http", "https"} and parsed.hostname in _LOOPBACK_HOSTS
 
 
 async def _get_client(client_id: str) -> dict[str, Any] | None:
@@ -230,7 +259,9 @@ async def register_client(request: Request) -> Response:
         or not 1 <= len(redirect_uris) <= 10
         or not all(isinstance(u, str) and len(u) <= 2048 and _valid_redirect_uri(u) for u in redirect_uris)
     ):
-        return _oauth_error("invalid_redirect_uri", "redirect_uris must be https (or loopback http) URLs")
+        return _oauth_error(
+            "invalid_redirect_uri", "redirect_uris must be claude.ai/claude.com or loopback URLs"
+        )
 
     auth_method = body.get("token_endpoint_auth_method", "none")
     if auth_method not in _AUTH_METHODS:
@@ -261,7 +292,9 @@ async def register_client(request: Request) -> Response:
         record["client_secret_hash"] = _hash(client_secret)
         response["client_secret"] = client_secret
         response["client_secret_expires_at"] = 0
-    await session_store.kv_set(f"{_CLIENT_PREFIX}{client_id}", json.dumps(record))
+    await session_store.kv_set(
+        f"{_CLIENT_PREFIX}{client_id}", json.dumps(record), ex=CLIENT_TTL_SECONDS
+    )
     return JSONResponse(response, status_code=201, headers={"Cache-Control": "no-store"})
 
 
@@ -296,7 +329,13 @@ async def authorize(request: Request) -> Response:
 
     chat_id = await _session_chat_id(request)
     if chat_id is None:
-        retry = html.escape(str(request.url), quote=True)
+        # Build Continue on the dashboard host: behind Next's `/api/*` rewrite,
+        # `request.url` names the API host, where the host-only `vig_session`
+        # cookie never exists — linking there would loop on this page forever.
+        retry_url = f"{dashboard_base()}{request.url.path}"
+        if request.url.query:
+            retry_url = f"{retry_url}?{request.url.query}"
+        retry = html.escape(retry_url, quote=True)
         login = html.escape(f"{dashboard_base()}/login", quote=True)
         return _page(
             "Sign in to Ownix",
@@ -380,22 +419,27 @@ def _client_credentials(request: Request, form: Any) -> tuple[str, str | None]:
         try:
             decoded = base64.b64decode(header[6:].strip()).decode()
             client_id, _, secret = decoded.partition(":")
-            return unquote(client_id), unquote(secret)
+            # RFC 6749 §2.3.1: both halves are form-urlencoded before base64.
+            return unquote_plus(client_id), unquote_plus(secret)
         except (ValueError, UnicodeDecodeError):
             return "", None
     secret = form.get("client_secret")
     return str(form.get("client_id", "")), (str(secret) if secret is not None else None)
 
 
-async def _issue_tokens(chat_id: int, client_id: str) -> dict[str, Any]:
-    access_token = await mcp_tokens.issue_mcp_token(chat_id, label=_ACCESS_TOKEN_LABEL)
+async def _issue_tokens(chat_id: int, client_id: str, grant_id: str) -> dict[str, Any]:
+    access_token = await mcp_tokens.issue_mcp_token(
+        chat_id, label=_ACCESS_TOKEN_LABEL, ttl=ACCESS_TTL_SECONDS, retain=REFRESH_TTL_SECONDS
+    )
+    access_token_id = mcp_tokens.mcp_token_id(access_token)
     refresh_token = await session_store._mint_token(
         _REFRESH_PREFIX,
         json.dumps(
             {
                 "chat_id": chat_id,
                 "client_id": client_id,
-                "access_token_id": mcp_tokens.mcp_token_id(access_token),
+                "grant_id": grant_id,
+                "access_token_id": access_token_id,
             }
         ),
         REFRESH_TTL_SECONDS,
@@ -403,9 +447,100 @@ async def _issue_tokens(chat_id: int, client_id: str) -> dict[str, Any]:
     return {
         "access_token": access_token,
         "token_type": "Bearer",
+        "expires_in": ACCESS_TTL_SECONDS,
         "refresh_token": refresh_token,
         "scope": " ".join(_SCOPES),
+        "_access_token_id": access_token_id,
     }
+
+
+def _token_response(tokens: dict[str, Any]) -> JSONResponse:
+    body = {k: v for k, v in tokens.items() if not k.startswith("_")}
+    return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+
+async def _touch_client(client_id: str, client: dict[str, Any]) -> None:
+    """Keep an in-use client registered: push its record's TTL back out."""
+    await session_store.kv_set(
+        f"{_CLIENT_PREFIX}{client_id}", json.dumps(client), ex=CLIENT_TTL_SECONDS
+    )
+
+
+async def _revoke_grant(chat_id: int, grant_id: str, access_token_id: str | None) -> None:
+    """Kill a grant: its current access token now, its refresh chain on next use."""
+    await session_store.kv_set(f"{_REVOKED_GRANT_PREFIX}{grant_id}", "1", ex=REFRESH_TTL_SECONDS)
+    if access_token_id:
+        await mcp_tokens.revoke_mcp_token(chat_id, access_token_id)
+
+
+async def _handle_code_reuse(code: str) -> None:
+    """RFC 6749 §4.1.2: a code presented twice means it leaked — revoke what
+    the first redemption issued."""
+    raw = await session_store.kv_get(f"{_USED_CODE_PREFIX}{_hash(code)}")
+    if raw is None:
+        return
+    used = json.loads(raw)
+    await _revoke_grant(int(used["chat_id"]), used["grant_id"], used["access_token_id"])
+
+
+async def _grant_authorization_code(
+    form: Any, client_id: str, client: dict[str, Any]
+) -> Response:
+    code = str(form.get("code", ""))
+    raw = await session_store._redeem_token(_CODE_PREFIX, code) if code else None
+    if raw is None:
+        if code:
+            await _handle_code_reuse(code)
+        return _oauth_error("invalid_grant", "Invalid or expired code")
+    grant = json.loads(raw)
+    if grant["client_id"] != client_id or grant["redirect_uri"] != form.get("redirect_uri"):
+        return _oauth_error("invalid_grant", "Code was issued to another client")
+    if not _pkce_matches(str(form.get("code_verifier", "")), grant["code_challenge"]):
+        return _oauth_error("invalid_grant", "PKCE verification failed")
+    chat_id = int(grant["chat_id"])
+    if await database.get_user_status(chat_id) != "approved":
+        return _oauth_error("invalid_grant", "Account is not active")
+    grant_id = secrets.token_urlsafe(16)
+    tokens = await _issue_tokens(chat_id, client_id, grant_id)
+    await session_store.kv_set(
+        f"{_USED_CODE_PREFIX}{_hash(code)}",
+        json.dumps(
+            {"chat_id": chat_id, "grant_id": grant_id, "access_token_id": tokens["_access_token_id"]}
+        ),
+        ex=CODE_TTL_SECONDS,
+    )
+    await _touch_client(client_id, client)
+    return _token_response(tokens)
+
+
+async def _grant_refresh_token(form: Any, client_id: str, client: dict[str, Any]) -> Response:
+    refresh = str(form.get("refresh_token", ""))
+    # Validate before consuming: a refresh token presented by the wrong client
+    # must not be burned out from under its real owner.
+    peeked = await session_store.kv_get(f"{_REFRESH_PREFIX}{refresh}") if refresh else None
+    if peeked is None or json.loads(peeked)["client_id"] != client_id:
+        return _oauth_error("invalid_grant", "Invalid or expired refresh token")
+    raw = await session_store._redeem_token(_REFRESH_PREFIX, refresh)
+    if raw is None:  # lost a race with a concurrent refresh
+        return _oauth_error("invalid_grant", "Invalid or expired refresh token")
+    grant = json.loads(raw)
+    chat_id = int(grant["chat_id"])
+    grant_id = grant["grant_id"]
+    if await session_store.kv_get(f"{_REVOKED_GRANT_PREFIX}{grant_id}") is not None:
+        return _oauth_error("invalid_grant", "Access was revoked")
+    # Dashboard revocation is authoritative: once the linked access token is
+    # revoked (not merely expired), its refresh token must not mint a
+    # replacement.
+    if not await mcp_tokens.mcp_token_exists(grant["access_token_id"]):
+        return _oauth_error("invalid_grant", "Access was revoked")
+    if await database.get_user_status(chat_id) != "approved":
+        return _oauth_error("invalid_grant", "Account is not active")
+    # Issue first, then revoke: a failure in between leaves the client with
+    # a working new pair instead of locking it out with nothing.
+    tokens = await _issue_tokens(chat_id, client_id, grant_id)
+    await mcp_tokens.revoke_mcp_token(chat_id, grant["access_token_id"])
+    await _touch_client(client_id, client)
+    return _token_response(tokens)
 
 
 @oauth_router.post("/api/oauth/token")
@@ -424,37 +559,7 @@ async def token(request: Request) -> Response:
 
     grant_type = form.get("grant_type")
     if grant_type == "authorization_code":
-        code = str(form.get("code", ""))
-        raw = await session_store._redeem_token(_CODE_PREFIX, code) if code else None
-        if raw is None:
-            return _oauth_error("invalid_grant", "Invalid or expired code")
-        grant = json.loads(raw)
-        if grant["client_id"] != client_id or grant["redirect_uri"] != form.get("redirect_uri"):
-            return _oauth_error("invalid_grant", "Code was issued to another client")
-        if not _pkce_matches(str(form.get("code_verifier", "")), grant["code_challenge"]):
-            return _oauth_error("invalid_grant", "PKCE verification failed")
-        if await database.get_user_status(int(grant["chat_id"])) != "approved":
-            return _oauth_error("invalid_grant", "Account is not active")
-        tokens = await _issue_tokens(int(grant["chat_id"]), client_id)
-        return JSONResponse(tokens, headers={"Cache-Control": "no-store"})
-
+        return await _grant_authorization_code(form, client_id, client)
     if grant_type == "refresh_token":
-        refresh = str(form.get("refresh_token", ""))
-        raw = await session_store._redeem_token(_REFRESH_PREFIX, refresh) if refresh else None
-        if raw is None:
-            return _oauth_error("invalid_grant", "Invalid or expired refresh token")
-        grant = json.loads(raw)
-        chat_id = int(grant["chat_id"])
-        if grant["client_id"] != client_id:
-            return _oauth_error("invalid_grant", "Refresh token was issued to another client")
-        # Dashboard revocation is authoritative: once the linked access token
-        # is revoked, its refresh token must not mint a replacement.
-        if not await mcp_tokens.mcp_token_exists(grant["access_token_id"]):
-            return _oauth_error("invalid_grant", "Access was revoked")
-        if await database.get_user_status(chat_id) != "approved":
-            return _oauth_error("invalid_grant", "Account is not active")
-        await mcp_tokens.revoke_mcp_token(chat_id, grant["access_token_id"])
-        tokens = await _issue_tokens(chat_id, client_id)
-        return JSONResponse(tokens, headers={"Cache-Control": "no-store"})
-
+        return await _grant_refresh_token(form, client_id, client)
     return _oauth_error("unsupported_grant_type", "Use authorization_code or refresh_token")

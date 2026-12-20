@@ -241,3 +241,157 @@ def test_confidential_client_requires_secret(client: TestClient) -> None:
 def test_register_rejects_non_https_redirects(client: TestClient) -> None:
     response = client.post("/api/oauth/register", json={"redirect_uris": ["http://evil.example/cb"]})
     assert response.status_code == 400
+
+
+def refresh_with(client: TestClient, client_id: str, token: str):
+    return client.post(
+        "/api/oauth/token",
+        data={"grant_type": "refresh_token", "refresh_token": token, "client_id": client_id},
+    )
+
+
+def full_grant(client: TestClient) -> tuple[dict, dict]:
+    registered = register(client)
+    verifier, challenge = pkce()
+    code = get_code(client, registered["client_id"], challenge)
+    tokens = exchange(client, registered["client_id"], code, verifier).json()
+    return registered, tokens
+
+
+def test_signed_out_continue_link_targets_dashboard_host(client: TestClient) -> None:
+    registered = register(client)
+    _, challenge = pkce()
+    response = client.get("/api/oauth/authorize", params=authorize_params(registered["client_id"], challenge))
+    match = re.search(r'<a class="btn primary" href="([^"]+)"', response.text)
+    assert match, response.text
+    continue_url = urlparse(match.group(1).replace("&amp;", "&"))
+    assert f"{continue_url.scheme}://{continue_url.netloc}" == DASH
+    assert continue_url.path == "/api/oauth/authorize"
+    assert parse_qs(continue_url.query)["client_id"] == [registered["client_id"]]
+
+
+@pytest.mark.parametrize(
+    "uri",
+    ["https://evil.example/cb", "https://claude.ai.evil.example/cb", "https://evilclaude.ai/cb"],
+)
+def test_register_rejects_redirect_hosts_outside_allowlist(client: TestClient, uri: str) -> None:
+    response = client.post("/api/oauth/register", json={"redirect_uris": [uri]})
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_redirect_uri"
+
+
+@pytest.mark.parametrize(
+    "uri", ["https://claude.com/api/mcp/auth_callback", "http://localhost:3334/cb", "http://127.0.0.1/cb"]
+)
+def test_register_accepts_allowlisted_and_loopback_redirects(client: TestClient, uri: str) -> None:
+    response = client.post("/api/oauth/register", json={"redirect_uris": [uri]})
+    assert response.status_code == 201
+
+
+def test_registered_client_record_expires(client: TestClient) -> None:
+    from src.api import mcp_oauth
+    from src.auth import session as session_store
+
+    registered = register(client)
+    _, expires_at = session_store._memory[f"oauth_client:{registered['client_id']}"]
+    assert expires_at is not None
+    assert mcp_oauth.CLIENT_TTL_SECONDS == mcp_oauth.REFRESH_TTL_SECONDS
+
+
+def test_access_token_expires_but_refresh_still_works(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time as time_module
+
+    from src.api import mcp_oauth
+
+    registered, tokens = full_grant(client)
+    assert tokens["expires_in"] == mcp_oauth.ACCESS_TTL_SECONDS
+    real_time = time_module.time
+    monkeypatch.setattr(
+        "src.auth.bearer_token_store.time.time", lambda: real_time() + mcp_oauth.ACCESS_TTL_SECONDS + 1
+    )
+    auth = {"Authorization": f"Bearer {tokens['access_token']}"}
+    assert client.get("/api/mcp/ping", headers=auth).status_code == 401
+    rotated = refresh_with(client, registered["client_id"], tokens["refresh_token"])
+    assert rotated.status_code == 200
+    monkeypatch.setattr("src.auth.bearer_token_store.time.time", real_time)
+    new_auth = {"Authorization": f"Bearer {rotated.json()['access_token']}"}
+    assert client.get("/api/mcp/ping", headers=new_auth).json() == {"chat_id": CHAT_ID}
+
+
+def test_expired_access_token_is_still_listed_for_revocation(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time as time_module
+
+    from src.api import mcp_oauth
+    from src.auth import mcp_tokens
+
+    _, tokens = full_grant(client)
+    real_time = time_module.time
+    monkeypatch.setattr(
+        "src.auth.bearer_token_store.time.time", lambda: real_time() + mcp_oauth.ACCESS_TTL_SECONDS + 1
+    )
+    listed = asyncio.run(mcp_tokens.list_mcp_tokens(CHAT_ID))
+    assert [t["id"] for t in listed] == [mcp_tokens.mcp_token_id(tokens["access_token"])]
+    assert listed[0]["expires_at"] is not None
+
+
+def test_code_reuse_revokes_issued_tokens(client: TestClient) -> None:
+    registered = register(client)
+    verifier, challenge = pkce()
+    code = get_code(client, registered["client_id"], challenge)
+    tokens = exchange(client, registered["client_id"], code, verifier).json()
+    assert exchange(client, registered["client_id"], code, verifier).status_code == 400
+    auth = {"Authorization": f"Bearer {tokens['access_token']}"}
+    assert client.get("/api/mcp/ping", headers=auth).status_code == 401
+    refreshed = refresh_with(client, registered["client_id"], tokens["refresh_token"])
+    assert refreshed.json()["error"] == "invalid_grant"
+
+
+def test_refresh_by_wrong_client_does_not_burn_token(client: TestClient) -> None:
+    registered, tokens = full_grant(client)
+    other = register(client)
+    wrong = refresh_with(client, other["client_id"], tokens["refresh_token"])
+    assert wrong.json()["error"] == "invalid_grant"
+    assert refresh_with(client, registered["client_id"], tokens["refresh_token"]).status_code == 200
+
+
+def test_basic_auth_credentials_are_form_decoded(client: TestClient) -> None:
+    from urllib.parse import quote_plus
+
+    from src.api import mcp_oauth
+
+    registered = register(client, token_endpoint_auth_method="client_secret_basic")
+    verifier, challenge = pkce()
+    code = get_code(client, registered["client_id"], challenge)
+    # Pretend the server-issued secret contains characters that form-encoding
+    # changes, and check the token endpoint decodes them back.
+    secret = "a b+c"
+    import json as json_module
+
+    from src.auth import session as session_store
+
+    key = f"oauth_client:{registered['client_id']}"
+    record = json_module.loads(session_store._memory[key][0])
+    record["client_secret_hash"] = mcp_oauth._hash(secret)
+    session_store._memory[key] = (json_module.dumps(record), session_store._memory[key][1])
+    basic = base64.b64encode(f"{quote_plus(registered['client_id'])}:{quote_plus(secret)}".encode()).decode()
+    response = client.post(
+        "/api/oauth/token",
+        headers={"Authorization": f"Basic {basic}"},
+        data={"grant_type": "authorization_code", "code": code, "redirect_uri": REDIRECT, "code_verifier": verifier},
+    )
+    assert response.status_code == 200
+
+
+def test_resource_metadata_matches_slashless_url(client: TestClient) -> None:
+    unauth = client.get("/api/mcp")
+    assert unauth.status_code == 401
+    header = unauth.headers["www-authenticate"]
+    assert header.endswith('oauth-protected-resource/api/mcp"')
+    resource = client.get("/.well-known/oauth-protected-resource/api/mcp").json()
+    assert resource["resource"] == f"{API}/api/mcp"
+    slashed = client.get("/api/mcp/ping").headers["www-authenticate"]
+    assert slashed.endswith('oauth-protected-resource/api/mcp/"')

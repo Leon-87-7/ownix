@@ -7,7 +7,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from src import database
-from src.auth import extension_tokens, mcp_tokens, session as session_store
+from src.auth import extension_tokens, mcp_tokens
+from src.auth import session as session_store
 from src.config import settings
 
 COOKIE_NAME = "vig_session"
@@ -112,7 +113,7 @@ class SessionMiddleware(BaseHTTPMiddleware):
                 # connectors) find the authorization server.
                 from src.api.mcp_oauth import www_authenticate_header
 
-                headers = {"WWW-Authenticate": www_authenticate_header()}
+                headers = {"WWW-Authenticate": www_authenticate_header(path)}
             return JSONResponse({"detail": "Not authenticated"}, status_code=401, headers=headers)
         if (
             not settings.REVIEWER_LOGIN_ENABLED

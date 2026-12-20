@@ -23,8 +23,14 @@ async def redeem_pairing_code(code: str) -> int | None:
     return await _store.redeem_pairing_code(code)
 
 
-async def issue_mcp_token(chat_id: int, *, label: str | None = None) -> str:
-    return await _store.issue_token(chat_id, label=label)
+async def issue_mcp_token(
+    chat_id: int,
+    *,
+    label: str | None = None,
+    ttl: int | None = None,
+    retain: int | None = None,
+) -> str:
+    return await _store.issue_token(chat_id, label=label, ttl=ttl, retain=retain)
 
 
 async def resolve_mcp_token(raw_token: str) -> int | None:
