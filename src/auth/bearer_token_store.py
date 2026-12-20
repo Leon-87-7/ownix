@@ -55,6 +55,20 @@ class BearerTokenStore:
     def _hash_token(raw_token: str) -> str:
         return hashlib.sha256(raw_token.encode()).hexdigest()
 
+    def token_id(self, raw_token: str) -> str:
+        """The public id (`list_tokens`/`revoke_token`) of a raw token."""
+        return self._hash_token(raw_token)
+
+    async def token_exists(self, token_id: str) -> bool:
+        """True until the token with this id is revoked (or its stored record
+        ages out). An access-expired token still exists: expiry stops it
+        authenticating, revocation removes it."""
+        return await self._get_metadata(token_id) is not None
+
+    async def token_metadata(self, token_id: str) -> dict[str, Any] | None:
+        """The stored record for a token id, or None once revoked/aged out."""
+        return await self._get_metadata(token_id)
+
     async def mint_pairing_code(self, chat_id: int, ttl: int | None = None) -> str:
         """Single-use, short-TTL pairing code that redeems to chat_id."""
         return await session_store._mint_token(
@@ -71,8 +85,12 @@ class BearerTokenStore:
         except ValueError:
             return None
 
-    async def _store_metadata(self, token_hash: str, metadata: dict[str, Any]) -> None:
-        await session_store.kv_set(f"{self._token_prefix}{token_hash}", json.dumps(metadata))
+    async def _store_metadata(
+        self, token_hash: str, metadata: dict[str, Any], *, retain: int | None = None
+    ) -> None:
+        await session_store.kv_set(
+            f"{self._token_prefix}{token_hash}", json.dumps(metadata), ex=retain
+        )
 
     async def _get_metadata(self, token_hash: str) -> dict[str, Any] | None:
         raw = await session_store.kv_get(f"{self._token_prefix}{token_hash}")
@@ -104,19 +122,40 @@ class BearerTokenStore:
     async def _index_members(self, chat_id: int) -> list[str]:
         return await session_store.set_members(f"{self._token_index_prefix}{chat_id}")
 
-    async def issue_token(self, chat_id: int, *, label: str | None = None) -> str:
+    async def issue_token(
+        self,
+        chat_id: int,
+        *,
+        label: str | None = None,
+        ttl: int | None = None,
+        retain: int | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> str:
         """Mint a new bearer token for chat_id. Returns the RAW token — the only
-        time it is ever available; only its hash is stored."""
+        time it is ever available; only its hash is stored.
+
+        `ttl` (seconds) makes the token stop authenticating after that long.
+        `retain` (seconds) is how long its record is kept at all — longer than
+        `ttl` for OAuth access tokens, so an expired one stays listed (and
+        revocable) for as long as its refresh token can replace it. Both
+        default to None: the classic never-expiring pairing token. `extra`
+        is stored alongside (e.g. the OAuth grant a token belongs to) and read
+        back with `token_metadata`.
+        """
         raw_token = secrets.token_urlsafe(32)
         token_hash = self._hash_token(raw_token)
+        now = time.time()
         await self._store_metadata(
             token_hash,
             {
                 "chat_id": chat_id,
-                "created_at": time.time(),
+                "created_at": now,
                 "last_used_at": None,
                 "label": label,
+                "expires_at": now + ttl if ttl is not None else None,
+                **(extra or {}),
             },
+            retain=retain,
         )
         await self._index_add(chat_id, token_hash)
         return raw_token
@@ -130,6 +169,9 @@ class BearerTokenStore:
         token_hash = self._hash_token(raw_token)
         metadata = await self._get_metadata(token_hash)
         if metadata is None:
+            return None
+        expires_at = metadata.get("expires_at")
+        if expires_at is not None and time.time() >= float(expires_at):
             return None
         chat_id = int(metadata["chat_id"])
         last_used = metadata.get("last_used_at")
@@ -147,6 +189,8 @@ class BearerTokenStore:
         for token_hash in await self._index_members(chat_id):
             metadata = await self._get_metadata(token_hash)
             if metadata is None:
+                # Record aged out (`retain`) — drop the dangling index entry.
+                await self._index_remove(chat_id, token_hash)
                 continue
             tokens.append(
                 {
@@ -154,6 +198,7 @@ class BearerTokenStore:
                     "created_at": metadata["created_at"],
                     "last_used_at": metadata["last_used_at"],
                     "label": metadata.get("label"),
+                    "expires_at": metadata.get("expires_at"),
                 }
             )
         return tokens

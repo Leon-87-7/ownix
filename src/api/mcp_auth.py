@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
+from src.api.mcp_oauth import revoke_token_and_grant
 from src.auth import mcp_tokens
 from src.intake import rate_limit
 from src.intake.client_key import resolve_client_key
@@ -60,7 +61,9 @@ async def list_tokens(request: Request) -> list[dict]:
 async def revoke_token(token_id: str, request: Request) -> Response:
     chat_id = _require_session_auth(request)
     rate_limit.enforce(f"mcp_tokens_revoke:{chat_id}", max_requests=30)
-    if not await mcp_tokens.revoke_mcp_token(chat_id, token_id):
+    # An OAuth connector token takes its whole grant down with it, so an
+    # in-flight refresh cannot leave the connector authorized.
+    if not await revoke_token_and_grant(chat_id, token_id):
         raise HTTPException(status_code=404, detail="Token not found")
     return Response(status_code=204)
 
