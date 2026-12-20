@@ -404,3 +404,27 @@ def test_consent_page_escapes_client_name(client: TestClient) -> None:
     page = client.get("/api/oauth/authorize", params=authorize_params(registered["client_id"], challenge))
     assert "<script>" not in page.text
     assert "&lt;script&gt;alert(1)&lt;/script&gt;&quot;x" in page.text
+
+
+def test_code_reuse_after_refresh_revokes_current_access_token(client: TestClient) -> None:
+    registered = register(client)
+    verifier, challenge = pkce()
+    code = get_code(client, registered["client_id"], challenge)
+    tokens = exchange(client, registered["client_id"], code, verifier).json()
+    rotated = refresh_with(client, registered["client_id"], tokens["refresh_token"]).json()
+    assert exchange(client, registered["client_id"], code, verifier).status_code == 400
+    auth = {"Authorization": f"Bearer {rotated['access_token']}"}
+    assert client.get("/api/mcp/ping", headers=auth).status_code == 401
+    assert refresh_with(client, registered["client_id"], rotated["refresh_token"]).status_code == 400
+
+
+def test_refresh_replay_revokes_attackers_rotated_tokens(client: TestClient) -> None:
+    registered, tokens = full_grant(client)
+    # The thief redeems the leaked refresh token first...
+    stolen = refresh_with(client, registered["client_id"], tokens["refresh_token"]).json()
+    # ...then the real client presents the same (now consumed) token.
+    replay = refresh_with(client, registered["client_id"], tokens["refresh_token"])
+    assert replay.json()["error"] == "invalid_grant"
+    auth = {"Authorization": f"Bearer {stolen['access_token']}"}
+    assert client.get("/api/mcp/ping", headers=auth).status_code == 401
+    assert refresh_with(client, registered["client_id"], stolen["refresh_token"]).status_code == 400

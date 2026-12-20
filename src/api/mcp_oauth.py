@@ -57,7 +57,8 @@ _CODE_PREFIX = "oauth_code:"
 _CONSENT_PREFIX = "oauth_consent:"
 _REFRESH_PREFIX = "oauth_refresh:"
 _USED_CODE_PREFIX = "oauth_code_used:"
-_REVOKED_GRANT_PREFIX = "oauth_grant_revoked:"
+_USED_REFRESH_PREFIX = "oauth_refresh_used:"
+_GRANT_PREFIX = "oauth_grant:"
 
 CODE_TTL_SECONDS = 600
 CONSENT_TTL_SECONDS = 600
@@ -449,6 +450,32 @@ def _client_credentials(request: Request, form: Any) -> tuple[str, str | None]:
     return str(form.get("client_id", "")), (str(secret) if secret is not None else None)
 
 
+# A grant is one user's consent to one client: it survives every refresh
+# rotation, and its record names the access token currently live for it, so
+# replay detection can revoke the token actually in use — not the one the
+# replayed credential originally carried.
+
+
+async def _get_grant(grant_id: str) -> dict[str, Any] | None:
+    raw = await session_store.kv_get(f"{_GRANT_PREFIX}{grant_id}")
+    return json.loads(raw) if raw is not None else None
+
+
+async def _save_grant(grant_id: str, grant: dict[str, Any]) -> None:
+    await session_store.kv_set(f"{_GRANT_PREFIX}{grant_id}", json.dumps(grant), ex=REFRESH_TTL_SECONDS)
+
+
+async def _revoke_grant(grant_id: str) -> None:
+    """Replay detected: mark the grant dead and revoke its current access token
+    now. Bearer auth never consults the grant, so the live token must go too."""
+    grant = await _get_grant(grant_id)
+    if grant is None or grant.get("revoked"):
+        return
+    grant["revoked"] = True
+    await _save_grant(grant_id, grant)
+    await mcp_tokens.revoke_mcp_token(int(grant["chat_id"]), grant["access_token_id"])
+
+
 async def _issue_tokens(chat_id: int, client_id: str, grant_id: str) -> dict[str, Any]:
     access_token = await mcp_tokens.issue_mcp_token(
         chat_id, label=_CONNECTOR_LABEL, ttl=ACCESS_TTL_SECONDS, retain=REFRESH_TTL_SECONDS
@@ -476,6 +503,21 @@ async def _issue_tokens(chat_id: int, client_id: str, grant_id: str) -> dict[str
     }
 
 
+async def _bind_tokens_to_grant(
+    grant_id: str, chat_id: int, client_id: str, tokens: dict[str, Any]
+) -> bool:
+    """Record the new access token as the grant's live one. Returns False —
+    after revoking the new token — if the grant was revoked meanwhile (a
+    replay landing between this rotation's checks and its write)."""
+    grant = await _get_grant(grant_id) or {"chat_id": chat_id, "client_id": client_id}
+    if grant.get("revoked"):
+        await mcp_tokens.revoke_mcp_token(chat_id, tokens["_access_token_id"])
+        return False
+    grant["access_token_id"] = tokens["_access_token_id"]
+    await _save_grant(grant_id, grant)
+    return True
+
+
 def _token_response(tokens: dict[str, Any]) -> JSONResponse:
     body = {k: v for k, v in tokens.items() if not k.startswith("_")}
     return JSONResponse(body, headers={"Cache-Control": "no-store"})
@@ -488,31 +530,17 @@ async def _touch_client(client_id: str, client: dict[str, Any]) -> None:
     )
 
 
-async def _revoke_grant(chat_id: int, grant_id: str, access_token_id: str | None) -> None:
-    """Kill a grant: its current access token now, its refresh chain on next use."""
-    await session_store.kv_set(f"{_REVOKED_GRANT_PREFIX}{grant_id}", "1", ex=REFRESH_TTL_SECONDS)
-    if access_token_id:
-        await mcp_tokens.revoke_mcp_token(chat_id, access_token_id)
-
-
-async def _handle_code_reuse(code: str) -> None:
-    """RFC 6749 §4.1.2: a code presented twice means it leaked — revoke what
-    the first redemption issued."""
-    raw = await session_store.kv_get(f"{_USED_CODE_PREFIX}{_hash(code)}")
-    if raw is None:
-        return
-    used = json.loads(raw)
-    await _revoke_grant(int(used["chat_id"]), used["grant_id"], used["access_token_id"])
-
-
 async def _grant_authorization_code(
     form: Any, client_id: str, client: dict[str, Any]
 ) -> Response:
     code = str(form.get("code", ""))
     raw = await session_store._redeem_token(_CODE_PREFIX, code) if code else None
     if raw is None:
-        if code:
-            await _handle_code_reuse(code)
+        # RFC 6749 §4.1.2: a code presented twice means it leaked — revoke
+        # the grant its first redemption created.
+        used = await session_store.kv_get(f"{_USED_CODE_PREFIX}{_hash(code)}") if code else None
+        if used is not None:
+            await _revoke_grant(used)
         return _oauth_error("invalid_grant", "Invalid or expired code")
     grant = json.loads(raw)
     if grant["client_id"] != client_id or grant["redirect_uri"] != form.get("redirect_uri"):
@@ -523,32 +551,39 @@ async def _grant_authorization_code(
     if await database.get_user_status(chat_id) != "approved":
         return _oauth_error("invalid_grant", "Account is not active")
     grant_id = secrets.token_urlsafe(16)
+    await session_store.kv_set(f"{_USED_CODE_PREFIX}{_hash(code)}", grant_id, ex=CODE_TTL_SECONDS)
     tokens = await _issue_tokens(chat_id, client_id, grant_id)
-    await session_store.kv_set(
-        f"{_USED_CODE_PREFIX}{_hash(code)}",
-        json.dumps(
-            {"chat_id": chat_id, "grant_id": grant_id, "access_token_id": tokens["_access_token_id"]}
-        ),
-        ex=CODE_TTL_SECONDS,
-    )
+    if not await _bind_tokens_to_grant(grant_id, chat_id, client_id, tokens):
+        return _oauth_error("invalid_grant", "Authorization code was reused")
     await _touch_client(client_id, client)
     return _token_response(tokens)
 
 
 async def _grant_refresh_token(form: Any, client_id: str, client: dict[str, Any]) -> Response:
     refresh = str(form.get("refresh_token", ""))
+    if not refresh:
+        return _oauth_error("invalid_grant", "Invalid or expired refresh token")
     # Validate before consuming: a refresh token presented by the wrong client
     # must not be burned out from under its real owner.
-    peeked = await session_store.kv_get(f"{_REFRESH_PREFIX}{refresh}") if refresh else None
-    if peeked is None or json.loads(peeked)["client_id"] != client_id:
+    peeked = await session_store.kv_get(f"{_REFRESH_PREFIX}{refresh}")
+    if peeked is not None and json.loads(peeked)["client_id"] != client_id:
         return _oauth_error("invalid_grant", "Invalid or expired refresh token")
     raw = await session_store._redeem_token(_REFRESH_PREFIX, refresh)
-    if raw is None:  # lost a race with a concurrent refresh
+    if raw is None:
+        # RFC 9700 §4.14.2: an already-rotated refresh token came back, so one
+        # of its two holders is not the client — revoke the whole grant.
+        used = await session_store.kv_get(f"{_USED_REFRESH_PREFIX}{_hash(refresh)}")
+        if used is not None:
+            await _revoke_grant(used)
         return _oauth_error("invalid_grant", "Invalid or expired refresh token")
     grant = json.loads(raw)
     chat_id = int(grant["chat_id"])
     grant_id = grant["grant_id"]
-    if await session_store.kv_get(f"{_REVOKED_GRANT_PREFIX}{grant_id}") is not None:
+    await session_store.kv_set(
+        f"{_USED_REFRESH_PREFIX}{_hash(refresh)}", grant_id, ex=REFRESH_TTL_SECONDS
+    )
+    record = await _get_grant(grant_id)
+    if record is None or record.get("revoked"):
         return _oauth_error("invalid_grant", "Access was revoked")
     # Dashboard revocation is authoritative: once the linked access token is
     # revoked (not merely expired), its refresh token must not mint a
@@ -560,6 +595,8 @@ async def _grant_refresh_token(form: Any, client_id: str, client: dict[str, Any]
     # Issue first, then revoke: a failure in between leaves the client with
     # a working new pair instead of locking it out with nothing.
     tokens = await _issue_tokens(chat_id, client_id, grant_id)
+    if not await _bind_tokens_to_grant(grant_id, chat_id, client_id, tokens):
+        return _oauth_error("invalid_grant", "Access was revoked")
     await mcp_tokens.revoke_mcp_token(chat_id, grant["access_token_id"])
     await _touch_client(client_id, client)
     return _token_response(tokens)
