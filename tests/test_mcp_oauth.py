@@ -459,3 +459,42 @@ def test_replay_racing_a_rotation_cannot_be_overwritten(
 
     # Neither the old nor the freshly issued access token survives.
     assert asyncio.run(mcp_tokens.list_mcp_tokens(CHAT_ID)) == []
+
+
+def test_dashboard_revoke_racing_a_refresh_leaves_nothing_authorized(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex's interleaving: the dashboard revokes the connector token after a
+    refresh has passed its checks but before it binds the replacement."""
+    from src.api import mcp_oauth
+    from src.auth import mcp_tokens
+
+    registered, tokens = full_grant(client)
+    old_id = mcp_tokens.mcp_token_id(tokens["access_token"])
+    original_issue = mcp_oauth._issue_tokens
+    fired: list[bool] = []
+
+    async def issue_then_dashboard_revoke(chat_id: int, client_id: str, grant_id: str):
+        issued = await original_issue(chat_id, client_id, grant_id)
+        if not fired:
+            fired.append(True)
+            # What DELETE /api/mcp/tokens/{id} runs (route covered below).
+            assert await mcp_oauth.revoke_token_and_grant(chat_id, old_id)
+        return issued
+
+    monkeypatch.setattr(mcp_oauth, "_issue_tokens", issue_then_dashboard_revoke)
+    response = refresh_with(client, registered["client_id"], tokens["refresh_token"])
+    assert response.json()["error"] == "invalid_grant"
+    assert asyncio.run(mcp_tokens.list_mcp_tokens(CHAT_ID)) == []
+
+
+def test_dashboard_revoke_of_connector_token_kills_refresh(client: TestClient) -> None:
+    from src.auth import mcp_tokens
+
+    registered, tokens = full_grant(client)
+    login(client)
+    token_id = mcp_tokens.mcp_token_id(tokens["access_token"])
+    assert client.delete(f"/api/mcp/tokens/{token_id}").status_code == 204
+    assert client.delete(f"/api/mcp/tokens/{token_id}").status_code == 404
+    client.cookies.clear()
+    assert refresh_with(client, registered["client_id"], tokens["refresh_token"]).status_code == 400

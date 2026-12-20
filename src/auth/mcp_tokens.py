@@ -29,8 +29,9 @@ async def issue_mcp_token(
     label: str | None = None,
     ttl: int | None = None,
     retain: int | None = None,
+    extra: dict[str, Any] | None = None,
 ) -> str:
-    return await _store.issue_token(chat_id, label=label, ttl=ttl, retain=retain)
+    return await _store.issue_token(chat_id, label=label, ttl=ttl, retain=retain, extra=extra)
 
 
 async def resolve_mcp_token(raw_token: str) -> int | None:
@@ -51,3 +52,7 @@ def mcp_token_id(raw_token: str) -> str:
 
 async def mcp_token_exists(token_id: str) -> bool:
     return await _store.token_exists(token_id)
+
+
+async def mcp_token_metadata(token_id: str) -> dict[str, Any] | None:
+    return await _store.token_metadata(token_id)

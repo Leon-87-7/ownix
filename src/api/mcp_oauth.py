@@ -486,9 +486,34 @@ async def _revoke_grant(grant_id: str) -> None:
         await mcp_tokens.revoke_mcp_token(int(grant["chat_id"]), grant["access_token_id"])
 
 
+async def revoke_token_and_grant(chat_id: int, token_id: str) -> bool:
+    """Dashboard revocation of an MCP token. False if `chat_id` has no such token.
+
+    An OAuth connector token takes its whole grant down with it.
+
+    Deleting only the clicked token is not enough: a refresh already past its
+    checks could still bind a replacement. Going through `_revoke_grant`
+    (flag first, then the grant's live token) gives the same ordering
+    guarantee as replay revocation. Pairing-flow tokens carry no grant and
+    are simply deleted.
+    """
+    metadata = await mcp_tokens.mcp_token_metadata(token_id)
+    if metadata is None or int(metadata["chat_id"]) != chat_id:
+        return False
+    grant_id = metadata.get("grant_id")
+    if grant_id:
+        await _revoke_grant(grant_id)
+    await mcp_tokens.revoke_mcp_token(chat_id, token_id)
+    return True
+
+
 async def _issue_tokens(chat_id: int, client_id: str, grant_id: str) -> dict[str, Any]:
     access_token = await mcp_tokens.issue_mcp_token(
-        chat_id, label=_CONNECTOR_LABEL, ttl=ACCESS_TTL_SECONDS, retain=REFRESH_TTL_SECONDS
+        chat_id,
+        label=_CONNECTOR_LABEL,
+        ttl=ACCESS_TTL_SECONDS,
+        retain=REFRESH_TTL_SECONDS,
+        extra={"grant_id": grant_id},
     )
     access_token_id = mcp_tokens.mcp_token_id(access_token)
     refresh_token = await session_store._mint_token(

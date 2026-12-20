@@ -65,6 +65,10 @@ class BearerTokenStore:
         authenticating, revocation removes it."""
         return await self._get_metadata(token_id) is not None
 
+    async def token_metadata(self, token_id: str) -> dict[str, Any] | None:
+        """The stored record for a token id, or None once revoked/aged out."""
+        return await self._get_metadata(token_id)
+
     async def mint_pairing_code(self, chat_id: int, ttl: int | None = None) -> str:
         """Single-use, short-TTL pairing code that redeems to chat_id."""
         return await session_store._mint_token(
@@ -125,6 +129,7 @@ class BearerTokenStore:
         label: str | None = None,
         ttl: int | None = None,
         retain: int | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> str:
         """Mint a new bearer token for chat_id. Returns the RAW token — the only
         time it is ever available; only its hash is stored.
@@ -133,7 +138,9 @@ class BearerTokenStore:
         `retain` (seconds) is how long its record is kept at all — longer than
         `ttl` for OAuth access tokens, so an expired one stays listed (and
         revocable) for as long as its refresh token can replace it. Both
-        default to None: the classic never-expiring pairing token.
+        default to None: the classic never-expiring pairing token. `extra`
+        is stored alongside (e.g. the OAuth grant a token belongs to) and read
+        back with `token_metadata`.
         """
         raw_token = secrets.token_urlsafe(32)
         token_hash = self._hash_token(raw_token)
@@ -146,6 +153,7 @@ class BearerTokenStore:
                 "last_used_at": None,
                 "label": label,
                 "expires_at": now + ttl if ttl is not None else None,
+                **(extra or {}),
             },
             retain=retain,
         )
