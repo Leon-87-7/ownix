@@ -132,6 +132,16 @@ def _allowed_hosts() -> list[str]:
     return hosts
 
 
+# Browser origins allowed to call the MCP endpoint. The SDK's DNS-rebinding
+# guard 403s any request carrying an `Origin` header not listed here (an empty
+# list rejects every Origin). claude.ai's custom-connector backend sends
+# `Origin: https://claude.ai`, so without these the OAuth connector signs in
+# and then has every MCP call refused. Requests with no Origin (Claude Code,
+# pairing-token clients) are unaffected. This does not grant access: every
+# call still needs a valid bearer token.
+_ALLOWED_ORIGINS = ["https://claude.ai", "https://claude.com"]
+
+
 mcp = FastMCP(
     "Ownix",
     instructions=(
@@ -144,7 +154,9 @@ mcp = FastMCP(
     streamable_http_path="/",
     stateless_http=True,
     json_response=True,
-    transport_security=TransportSecuritySettings(allowed_hosts=_allowed_hosts()),
+    transport_security=TransportSecuritySettings(
+        allowed_hosts=_allowed_hosts(), allowed_origins=_ALLOWED_ORIGINS
+    ),
 )
 
 
