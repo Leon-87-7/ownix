@@ -37,3 +37,11 @@ async def list_mcp_tokens(chat_id: int) -> list[dict[str, Any]]:
 
 async def revoke_mcp_token(chat_id: int, token_id: str) -> bool:
     return await _store.revoke_token(chat_id, token_id)
+
+
+def mcp_token_id(raw_token: str) -> str:
+    return _store.token_id(raw_token)
+
+
+async def mcp_token_exists(token_id: str) -> bool:
+    return await _store.token_exists(token_id)

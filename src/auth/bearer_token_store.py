@@ -55,6 +55,14 @@ class BearerTokenStore:
     def _hash_token(raw_token: str) -> str:
         return hashlib.sha256(raw_token.encode()).hexdigest()
 
+    def token_id(self, raw_token: str) -> str:
+        """The public id (`list_tokens`/`revoke_token`) of a raw token."""
+        return self._hash_token(raw_token)
+
+    async def token_exists(self, token_id: str) -> bool:
+        """True while the token with this id is live (not revoked)."""
+        return await self._get_metadata(token_id) is not None
+
     async def mint_pairing_code(self, chat_id: int, ttl: int | None = None) -> str:
         """Single-use, short-TTL pairing code that redeems to chat_id."""
         return await session_store._mint_token(

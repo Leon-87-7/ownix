@@ -1,0 +1,460 @@
+"""OAuth 2.1 front door for the MCP server, so claude.ai custom connectors can sign in.
+
+claude.ai's custom-connector form only offers OAuth or no sign-in, so the
+pairing-code + static bearer flow in `src/api/mcp_auth.py` cannot be used
+there. This module is a thin OAuth layer over that same token store — it does
+not introduce a new credential type:
+
+- Discovery: RFC 9728 protected-resource metadata and RFC 8414
+  authorization-server metadata under `/.well-known/`.
+- Dynamic client registration (RFC 7591) at `/api/oauth/register`.
+- Authorization-code + PKCE (S256 only) at `/api/oauth/authorize`. The
+  advertised authorize URL lives on the *dashboard* host, because the
+  `vig_session` cookie is host-only there (the dashboard reaches this API
+  through Next's `/api/*` rewrite). The signed-in dashboard session is the
+  login; the user clicks Approve on a minimal consent page.
+- `/api/oauth/token` issues a normal MCP bearer token
+  (`mcp_tokens.issue_mcp_token`) as the access token — the existing
+  middleware already resolves it on `/api/mcp/*` — plus a rotating,
+  single-use refresh token bound to that access token.
+
+Revoking the connector's token in the dashboard is authoritative: a refresh
+token whose linked access token is gone is rejected, so the client cannot
+silently mint a replacement.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import html
+import json
+import secrets
+import time
+from typing import Any
+from urllib.parse import unquote, urlencode, urlparse
+
+from fastapi import APIRouter, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+
+from src import database
+from src.auth import mcp_tokens
+from src.auth import session as session_store
+from src.config import settings
+from src.intake import rate_limit
+from src.intake.client_key import resolve_client_key
+
+COOKIE_NAME = "vig_session"
+
+_CLIENT_PREFIX = "oauth_client:"
+_CODE_PREFIX = "oauth_code:"
+_CONSENT_PREFIX = "oauth_consent:"
+_REFRESH_PREFIX = "oauth_refresh:"
+
+CODE_TTL_SECONDS = 600
+CONSENT_TTL_SECONDS = 600
+REFRESH_TTL_SECONDS = 90 * 24 * 3600
+
+_ACCESS_TOKEN_LABEL = "OAuth connector"
+_SCOPES = ["offline_access"]
+_AUTH_METHODS = ("none", "client_secret_post", "client_secret_basic")
+_BLOCKED_SESSION_SOURCES = frozenset({"reviewer_login", "viewer_login"})
+
+oauth_router = APIRouter(tags=["mcp-oauth"])
+
+
+# --- URLs ---------------------------------------------------------------------
+
+
+def api_base() -> str:
+    return settings.WEBHOOK_URL.rstrip("/")
+
+
+def dashboard_base() -> str:
+    return (settings.DASHBOARD_URL or settings.WEBHOOK_URL).rstrip("/")
+
+
+def mcp_resource_url() -> str:
+    """The URL users paste into the connector form (trailing slash: the MCP
+    app is mounted at /api/mcp with streamable_http_path="/")."""
+    return f"{api_base()}/api/mcp/"
+
+
+def resource_metadata_url() -> str:
+    return f"{api_base()}/.well-known/oauth-protected-resource/api/mcp/"
+
+
+def www_authenticate_header() -> str:
+    return f'Bearer resource_metadata="{resource_metadata_url()}"'
+
+
+# --- Discovery ----------------------------------------------------------------
+
+
+def _protected_resource_metadata() -> dict[str, Any]:
+    return {
+        "resource": mcp_resource_url(),
+        "authorization_servers": [api_base()],
+        "scopes_supported": _SCOPES,
+        "bearer_methods_supported": ["header"],
+        "resource_name": "Ownix",
+    }
+
+
+@oauth_router.get("/.well-known/oauth-protected-resource")
+@oauth_router.get("/.well-known/oauth-protected-resource/api/mcp")
+@oauth_router.get("/.well-known/oauth-protected-resource/api/mcp/")
+async def protected_resource_metadata() -> dict[str, Any]:
+    return _protected_resource_metadata()
+
+
+@oauth_router.get("/.well-known/oauth-authorization-server")
+async def authorization_server_metadata() -> dict[str, Any]:
+    return {
+        "issuer": api_base(),
+        "authorization_endpoint": f"{dashboard_base()}/api/oauth/authorize",
+        "token_endpoint": f"{api_base()}/api/oauth/token",
+        "registration_endpoint": f"{api_base()}/api/oauth/register",
+        "scopes_supported": _SCOPES,
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": list(_AUTH_METHODS),
+    }
+
+
+# --- Helpers ------------------------------------------------------------------
+
+
+def _oauth_error(error: str, description: str, status: int = 400) -> JSONResponse:
+    return JSONResponse(
+        {"error": error, "error_description": description},
+        status_code=status,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _hash(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _valid_redirect_uri(uri: str) -> bool:
+    try:
+        parsed = urlparse(uri)
+    except ValueError:
+        return False
+    if parsed.fragment or not parsed.netloc:
+        return False
+    if parsed.scheme == "https":
+        return True
+    # Loopback redirects for local/native clients (RFC 8252 §7.3).
+    return parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+
+
+async def _get_client(client_id: str) -> dict[str, Any] | None:
+    if not client_id or len(client_id) > 128:
+        return None
+    raw = await session_store.kv_get(f"{_CLIENT_PREFIX}{client_id}")
+    if raw is None:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+
+
+def _pkce_matches(verifier: str, challenge: str) -> bool:
+    if not 43 <= len(verifier) <= 128:
+        return False
+    digest = hashlib.sha256(verifier.encode("ascii", "ignore")).digest()
+    computed = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+    return hmac.compare_digest(computed, challenge)
+
+
+def _with_query(uri: str, params: dict[str, str]) -> str:
+    separator = "&" if urlparse(uri).query else "?"
+    return f"{uri}{separator}{urlencode(params)}"
+
+
+async def _session_chat_id(request: Request) -> int | None:
+    """The approved, real (non-reviewer/viewer) dashboard user, or None."""
+    session_id = request.cookies.get(COOKIE_NAME)
+    user = await session_store.resolve(session_id) if session_id else None
+    if user is None or user.get("source") in _BLOCKED_SESSION_SOURCES:
+        return None
+    chat_id = int(user["id"])
+    if await database.get_user_status(chat_id) != "approved":
+        return None
+    return chat_id
+
+
+def _page(title: str, body: str, status: int = 200) -> HTMLResponse:
+    return HTMLResponse(
+        f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{html.escape(title)}</title>
+<style>
+body{{font-family:system-ui,sans-serif;background:#0f1115;color:#e8e8ea;display:grid;
+place-items:center;min-height:100vh;margin:0;padding:16px;box-sizing:border-box}}
+main{{max-width:420px;width:100%;background:#181b21;border:1px solid #2a2e37;border-radius:12px;padding:24px}}
+h1{{font-size:1.2rem;margin:0 0 12px}} p{{line-height:1.5;color:#b8bac2}}
+.row{{display:flex;gap:12px;margin-top:20px}}
+button,a.btn{{flex:1;padding:10px 14px;border-radius:8px;border:1px solid #2a2e37;font-size:1rem;
+cursor:pointer;text-align:center;text-decoration:none;color:#e8e8ea;background:transparent}}
+button.primary,a.primary{{background:#e8e8ea;color:#0f1115;border-color:#e8e8ea}}
+</style></head><body><main>{body}</main></body></html>""",
+        status_code=status,
+        headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY"},
+    )
+
+
+# --- Registration -------------------------------------------------------------
+
+
+@oauth_router.post("/api/oauth/register")
+async def register_client(request: Request) -> Response:
+    rate_limit.enforce(f"oauth_register:{resolve_client_key(request)}", max_requests=10)
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return _oauth_error("invalid_client_metadata", "Body must be JSON")
+    if not isinstance(body, dict):
+        return _oauth_error("invalid_client_metadata", "Body must be a JSON object")
+
+    redirect_uris = body.get("redirect_uris")
+    if (
+        not isinstance(redirect_uris, list)
+        or not 1 <= len(redirect_uris) <= 10
+        or not all(isinstance(u, str) and len(u) <= 2048 and _valid_redirect_uri(u) for u in redirect_uris)
+    ):
+        return _oauth_error("invalid_redirect_uri", "redirect_uris must be https (or loopback http) URLs")
+
+    auth_method = body.get("token_endpoint_auth_method", "none")
+    if auth_method not in _AUTH_METHODS:
+        auth_method = "none"
+    client_name = body.get("client_name")
+    if not isinstance(client_name, str) or not client_name.strip():
+        client_name = "MCP client"
+    client_name = client_name.strip()[:100]
+
+    client_id = secrets.token_urlsafe(24)
+    record: dict[str, Any] = {
+        "client_name": client_name,
+        "redirect_uris": redirect_uris,
+        "token_endpoint_auth_method": auth_method,
+        "created_at": time.time(),
+    }
+    response: dict[str, Any] = {
+        "client_id": client_id,
+        "client_id_issued_at": int(record["created_at"]),
+        "client_name": client_name,
+        "redirect_uris": redirect_uris,
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": auth_method,
+    }
+    if auth_method != "none":
+        client_secret = secrets.token_urlsafe(32)
+        record["client_secret_hash"] = _hash(client_secret)
+        response["client_secret"] = client_secret
+        response["client_secret_expires_at"] = 0
+    await session_store.kv_set(f"{_CLIENT_PREFIX}{client_id}", json.dumps(record))
+    return JSONResponse(response, status_code=201, headers={"Cache-Control": "no-store"})
+
+
+# --- Authorization ------------------------------------------------------------
+
+
+@oauth_router.get("/api/oauth/authorize")
+async def authorize(request: Request) -> Response:
+    params = request.query_params
+    client = await _get_client(params.get("client_id", ""))
+    redirect_uri = params.get("redirect_uri", "")
+    # Until client_id + redirect_uri are verified, errors render here instead
+    # of redirecting — never bounce to an unregistered URI (open redirect).
+    if client is None:
+        return _page("Ownix", "<h1>Unknown application</h1><p>This sign-in link is invalid.</p>", 400)
+    if redirect_uri not in client["redirect_uris"]:
+        return _page("Ownix", "<h1>Invalid redirect</h1><p>This sign-in link is invalid.</p>", 400)
+
+    state = params.get("state", "")
+
+    def fail(error: str) -> RedirectResponse:
+        query = {"error": error}
+        if state:
+            query["state"] = state
+        return RedirectResponse(_with_query(redirect_uri, query), status_code=302)
+
+    if params.get("response_type") != "code":
+        return fail("unsupported_response_type")
+    challenge = params.get("code_challenge", "")
+    if params.get("code_challenge_method") != "S256" or not 43 <= len(challenge) <= 128:
+        return fail("invalid_request")
+
+    chat_id = await _session_chat_id(request)
+    if chat_id is None:
+        retry = html.escape(str(request.url), quote=True)
+        login = html.escape(f"{dashboard_base()}/login", quote=True)
+        return _page(
+            "Sign in to Ownix",
+            "<h1>Sign in to Ownix first</h1>"
+            "<p>Sign in to the Ownix dashboard in this browser, then come back to this tab "
+            "and press Continue.</p>"
+            f'<div class="row"><a class="btn" href="{login}" target="_blank" rel="noopener">Sign in</a>'
+            f'<a class="btn primary" href="{retry}">Continue</a></div>',
+        )
+
+    ticket = await session_store._mint_token(
+        _CONSENT_PREFIX,
+        json.dumps(
+            {
+                "chat_id": chat_id,
+                "client_id": params["client_id"],
+                "redirect_uri": redirect_uri,
+                "code_challenge": challenge,
+                "state": state,
+            }
+        ),
+        CONSENT_TTL_SECONDS,
+    )
+    name = html.escape(client["client_name"])
+    host = html.escape(urlparse(redirect_uri).netloc)
+    return _page(
+        "Connect to Ownix",
+        f"<h1>Connect {name} to Ownix?</h1>"
+        f"<p><strong>{name}</strong> ({host}) will be able to read your Index, manage your "
+        "Spaces and delete links you approve, using the Ownix MCP tools.</p>"
+        "<p>You can revoke access any time from the dashboard's MCP tokens list.</p>"
+        '<form method="post" action="/api/oauth/authorize" class="row">'
+        f'<input type="hidden" name="ticket" value="{html.escape(ticket, quote=True)}">'
+        '<button type="submit" name="decision" value="deny">Cancel</button>'
+        '<button type="submit" name="decision" value="approve" class="primary">Approve</button>'
+        "</form>",
+    )
+
+
+@oauth_router.post("/api/oauth/authorize")
+async def authorize_decision(request: Request) -> Response:
+    form = await request.form()
+    ticket = str(form.get("ticket", ""))
+    raw = await session_store._redeem_token(_CONSENT_PREFIX, ticket) if ticket else None
+    if raw is None:
+        return _page("Ownix", "<h1>This request expired</h1><p>Start the connection again.</p>", 400)
+    consent = json.loads(raw)
+    # The ticket alone is not enough: the browser submitting it must still be
+    # signed in as the same user who saw the consent page.
+    if await _session_chat_id(request) != consent["chat_id"]:
+        return _page("Ownix", "<h1>Session mismatch</h1><p>Start the connection again.</p>", 403)
+
+    query: dict[str, str] = {}
+    if form.get("decision") == "approve":
+        code = await session_store._mint_token(
+            _CODE_PREFIX,
+            json.dumps(
+                {
+                    "chat_id": consent["chat_id"],
+                    "client_id": consent["client_id"],
+                    "redirect_uri": consent["redirect_uri"],
+                    "code_challenge": consent["code_challenge"],
+                }
+            ),
+            CODE_TTL_SECONDS,
+        )
+        query["code"] = code
+    else:
+        query["error"] = "access_denied"
+    if consent["state"]:
+        query["state"] = consent["state"]
+    return RedirectResponse(_with_query(consent["redirect_uri"], query), status_code=302)
+
+
+# --- Token --------------------------------------------------------------------
+
+
+def _client_credentials(request: Request, form: Any) -> tuple[str, str | None]:
+    header = request.headers.get("authorization", "")
+    if header.lower().startswith("basic "):
+        try:
+            decoded = base64.b64decode(header[6:].strip()).decode()
+            client_id, _, secret = decoded.partition(":")
+            return unquote(client_id), unquote(secret)
+        except (ValueError, UnicodeDecodeError):
+            return "", None
+    secret = form.get("client_secret")
+    return str(form.get("client_id", "")), (str(secret) if secret is not None else None)
+
+
+async def _issue_tokens(chat_id: int, client_id: str) -> dict[str, Any]:
+    access_token = await mcp_tokens.issue_mcp_token(chat_id, label=_ACCESS_TOKEN_LABEL)
+    refresh_token = await session_store._mint_token(
+        _REFRESH_PREFIX,
+        json.dumps(
+            {
+                "chat_id": chat_id,
+                "client_id": client_id,
+                "access_token_id": mcp_tokens.mcp_token_id(access_token),
+            }
+        ),
+        REFRESH_TTL_SECONDS,
+    )
+    return {
+        "access_token": access_token,
+        "token_type": "Bearer",
+        "refresh_token": refresh_token,
+        "scope": " ".join(_SCOPES),
+    }
+
+
+@oauth_router.post("/api/oauth/token")
+async def token(request: Request) -> Response:
+    rate_limit.enforce(f"oauth_token:{resolve_client_key(request)}", max_requests=30)
+    form = await request.form()
+    client_id, client_secret = _client_credentials(request, form)
+    client = await _get_client(client_id)
+    if client is None:
+        return _oauth_error("invalid_client", "Unknown client", 401)
+    expected_secret = client.get("client_secret_hash")
+    if expected_secret is not None and (
+        client_secret is None or not hmac.compare_digest(_hash(client_secret), expected_secret)
+    ):
+        return _oauth_error("invalid_client", "Client authentication failed", 401)
+
+    grant_type = form.get("grant_type")
+    if grant_type == "authorization_code":
+        code = str(form.get("code", ""))
+        raw = await session_store._redeem_token(_CODE_PREFIX, code) if code else None
+        if raw is None:
+            return _oauth_error("invalid_grant", "Invalid or expired code")
+        grant = json.loads(raw)
+        if grant["client_id"] != client_id or grant["redirect_uri"] != form.get("redirect_uri"):
+            return _oauth_error("invalid_grant", "Code was issued to another client")
+        if not _pkce_matches(str(form.get("code_verifier", "")), grant["code_challenge"]):
+            return _oauth_error("invalid_grant", "PKCE verification failed")
+        if await database.get_user_status(int(grant["chat_id"])) != "approved":
+            return _oauth_error("invalid_grant", "Account is not active")
+        tokens = await _issue_tokens(int(grant["chat_id"]), client_id)
+        return JSONResponse(tokens, headers={"Cache-Control": "no-store"})
+
+    if grant_type == "refresh_token":
+        refresh = str(form.get("refresh_token", ""))
+        raw = await session_store._redeem_token(_REFRESH_PREFIX, refresh) if refresh else None
+        if raw is None:
+            return _oauth_error("invalid_grant", "Invalid or expired refresh token")
+        grant = json.loads(raw)
+        chat_id = int(grant["chat_id"])
+        if grant["client_id"] != client_id:
+            return _oauth_error("invalid_grant", "Refresh token was issued to another client")
+        # Dashboard revocation is authoritative: once the linked access token
+        # is revoked, its refresh token must not mint a replacement.
+        if not await mcp_tokens.mcp_token_exists(grant["access_token_id"]):
+            return _oauth_error("invalid_grant", "Access was revoked")
+        if await database.get_user_status(chat_id) != "approved":
+            return _oauth_error("invalid_grant", "Account is not active")
+        await mcp_tokens.revoke_mcp_token(chat_id, grant["access_token_id"])
+        tokens = await _issue_tokens(chat_id, client_id)
+        return JSONResponse(tokens, headers={"Cache-Control": "no-store"})
+
+    return _oauth_error("unsupported_grant_type", "Use authorization_code or refresh_token")

@@ -39,7 +39,10 @@ _OPEN_API_PATHS = frozenset(
         "/api/mcp/token",
     ]
 )
-_OPEN_API_PREFIXES = ("/api/preview/",)
+# OAuth front door for MCP connectors (src/api/mcp_oauth.py): register/token
+# carry their own client credentials, and authorize resolves the session
+# cookie itself so it can render a sign-in page instead of a bare 401.
+_OPEN_API_PREFIXES = ("/api/preview/", "/api/oauth/")
 
 _PRE_APPROVAL_AUTH_PATHS = frozenset(
     [
@@ -103,7 +106,14 @@ class SessionMiddleware(BaseHTTPMiddleware):
                 if handoff_session_id:
                     user = await session_store.resolve(handoff_session_id)
         if user is None:
-            return JSONResponse({"detail": "Not authenticated"}, status_code=401)
+            headers = None
+            if path.startswith("/api/mcp/") or path == "/api/mcp":
+                # RFC 9728 discovery hint — how OAuth clients (claude.ai
+                # connectors) find the authorization server.
+                from src.api.mcp_oauth import www_authenticate_header
+
+                headers = {"WWW-Authenticate": www_authenticate_header()}
+            return JSONResponse({"detail": "Not authenticated"}, status_code=401, headers=headers)
         if (
             not settings.REVIEWER_LOGIN_ENABLED
             and (

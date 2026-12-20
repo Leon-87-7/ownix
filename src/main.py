@@ -17,6 +17,7 @@ from src.api.google_oauth import google_oauth_router
 from src.api.intake import intake_router
 from src.api.jobs import jobs_router
 from src.api.mcp_auth import mcp_auth_router
+from src.api.mcp_oauth import oauth_router
 from src.api.newsletter_digest import newsletter_digest_router
 from src.api.parsed import parsed_router
 from src.api.preview import preview_router
@@ -217,6 +218,7 @@ app.include_router(newsletter_digest_router)
 app.include_router(intake_router)
 app.include_router(extension_auth_router)
 app.include_router(mcp_auth_router)
+app.include_router(oauth_router)
 app.include_router(google_oauth_router)
 app.include_router(parsed_router)
 app.include_router(spaces_router)
